@@ -1,190 +1,230 @@
-// Dip-bounce bot for the pump.fun 6h paper replay (hello / batch / orders / slot).
+// Dip-bounce bot for the pump.fun paper replay.
 //
-// Chasing a fresh coin's first vertical move means buying other traders'
-// exit liquidity: on the dev window a momentum entry that buys strength
-// loses steadily after curve fees. The coins worth trading are the ones
-// that already proved demand and then pulled back:
+// The idea is patience: a fresh coin's first vertical move is not chased.
+// Every coin is watched from its CreateEvent, and a buy is only considered
+// once the coin has already proven itself (a peak well above its launch
+// price, real SOL depth in the curve, a decent trade count) and then pulled
+// back hard from that peak while still holding above launch — and only
+// after the price has bounced off its post-peak low, so the bot is buying a
+// turn, not catching a falling knife. Exits are mechanical and quick.
 //
-// - Watch every coin from its CreateEvent; remember the launch price, the
-//   peak price, and the lowest price seen since that peak (batch-end
-//   curve state, the same snapshot orders are decided on).
-// - Enter only a proven coin in a pullback: peak at least 3.5x launch,
-//   price now 15-60% below that peak but still at or above launch, at
-//   least 20 trades, real quote reserve at least 15 SOL (real depth, and
-//   the 1%-of-reserve size cap still allows a meaningful stake), and
-//   price already bounced at least 5% off its post-peak low, so the bot
-//   buys a turn, not a falling knife. Age 50-30000 slots.
-// - Stake scales with reserve depth: 0.35 SOL base, 0.55 at 20+ SOL of
-//   real reserve, 0.80 at 40+; never above the size cap, never below the
-//   0.01 SOL round-trip guardrail minimum. One entry per coin, at most
-//   5 open positions (the harness cap).
-// - Exits are mechanical and quick, because a bounce that stalls is a
-//   dump resuming: a 12% trailing stop below the post-entry peak, a -30%
-//   hard stop, take profit at +100%, and an 800-slot time stop so slots
-//   recycle into fresher pullbacks.
-// - Deterministic: no clock, no randomness, bigint math only; coins are
-//   considered in first-seen order, exits before entries each batch.
+// Protocol shape: after the hello, each batch carries one slot's events and
+// the bot answers with its orders for that slot. All price work is bigint
+// cross-multiplication on curve reserves — no clock, no randomness, no
+// network — so two runs over the same replay produce identical orders.
 
-import { LAMPORTS_PER_SOL, runBot, type OrderInput } from './vendor/makefun-bot.ts';
+import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
+import type { Batch, BotState, Curve, OrderInput } from './vendor/makefun-bot.ts';
+
+// A price is kept as the raw reserve pair it came from: quote per token is
+// virtual_quote_reserves / virtual_token_reserves. Keeping the pair lets
+// every comparison stay in exact bigint arithmetic instead of floats.
+interface Price {
+  quote: bigint;
+  token: bigint;
+}
+
+interface Coin {
+  mint: string;
+  createdSlot: number;
+  launch: Price;
+  peak: Price;
+  lowSincePeak: Price;
+  entered: boolean;
+  entryPrice: Price | null;
+  entrySlot: number;
+  peakSinceEntry: Price | null;
+  exitSent: boolean;
+}
 
 const SOL = LAMPORTS_PER_SOL;
 const MIN_AGE_SLOTS = 50;
 const MAX_AGE_SLOTS = 30_000;
 const MIN_TRADES = 20;
-const MIN_PEAK_RUNUP_BPS = 35_000n; // peak >= 3.5x launch
-const MAX_PRICE_VS_PEAK_BPS = 8_500n; // price at least 15% below peak
-const MIN_PRICE_VS_PEAK_BPS = 4_000n; // price at most 60% below peak
-const MIN_BOUNCE_BPS = 10_500n; // price >= 1.05x post-peak low
-const MIN_REAL_QUOTE = 15n * SOL;
-const BASE_STAKE = (35n * SOL) / 100n; // 0.35 SOL
-const MID_STAKE = (55n * SOL) / 100n; // 0.55 SOL
-const MAX_STAKE = (80n * SOL) / 100n; // 0.80 SOL
-const MIN_STAKE = (12n * SOL) / 1000n; // 0.012 SOL, above the 0.01 guardrail
-const SLIPPAGE_BPS = 1_500;
-const TRAIL_BPS = 1_200n; // exit 12% below post-entry peak
-const HARD_STOP_BPS = 3_000n; // exit at -30% from entry
-const TAKE_PROFIT_BPS = 10_000n; // +100%: sell all
+const MIN_REAL_RESERVE = 15n * SOL;
+const STAKE_BASE = 350_000_000n; // 0.35 SOL
+const STAKE_DEEP = 550_000_000n; // 0.55 SOL once the reserve reaches 20 SOL
+const STAKE_DEEPER = 800_000_000n; // 0.80 SOL once the reserve reaches 40 SOL
+const DEEP_RESERVE = 20n * SOL;
+const DEEPER_RESERVE = 40n * SOL;
+const MIN_ORDER = 12_000_000n; // 0.012 SOL: below this the trade is not worth its fees
+const SLIPPAGE_BPS = 1500;
 const TIME_STOP_SLOTS = 800;
 
-interface Watch {
-  launchNum: bigint;
-  launchDen: bigint;
-  peakNum: bigint;
-  peakDen: bigint;
-  lowNum: bigint;
-  lowDen: bigint;
-  entered: boolean;
-  entryNum: bigint;
-  entryDen: bigint;
-  entrySlot: number;
-  postPeakNum: bigint;
-  postPeakDen: bigint;
-  exitSent: boolean;
+const coins = new Map<string, Coin>();
+
+function priceOf(curve: Curve): Price | null {
+  if (curve.virtual_quote_reserves === 0n || curve.virtual_token_reserves === 0n) return null;
+  return { quote: curve.virtual_quote_reserves, token: curve.virtual_token_reserves };
 }
 
-const watches = new Map<string, Watch>();
-
-/** num/den >= refNum/refDen * bps/10000, integer-exact. */
-function priceGe(num: bigint, den: bigint, refNum: bigint, refDen: bigint, bps: bigint): boolean {
-  return num * refDen * 10_000n >= refNum * den * bps;
+// Sign of a - b for two reserve-pair prices, by cross-multiplication.
+function comparePrice(a: Price, b: Price): number {
+  const left = a.quote * b.token;
+  const right = b.quote * a.token;
+  if (left > right) return 1;
+  if (left < right) return -1;
+  return 0;
 }
 
-/** num/den <= refNum/refDen * bps/10000, integer-exact. */
-function priceLe(num: bigint, den: bigint, refNum: bigint, refDen: bigint, bps: bigint): boolean {
-  return num * refDen * 10_000n <= refNum * den * bps;
+// Is a at least num/den times b?  a/b >= num/den, cross-multiplied.
+function atLeastRatio(a: Price, b: Price, num: bigint, den: bigint): boolean {
+  return a.quote * b.token * den >= num * a.token * b.quote;
 }
 
-await runBot({
-  onBatch(state, batch) {
-    const { caps } = state.hello;
-    const tx = state.txFeeLamports();
-    const slot = state.slot;
-    const orders: OrderInput[] = [];
+// Is a at most num/den times b?
+function atMostRatio(a: Price, b: Price, num: bigint, den: bigint): boolean {
+  return a.quote * b.token * den <= num * a.token * b.quote;
+}
 
-    // Refresh watches from this batch's mints. The SDK curve state is the
-    // batch-end snapshot, so launch/peak/low all track batch-end prices.
-    const seenNow = new Set<string>();
-    for (const e of batch.events) {
-      if (seenNow.has(e.mint)) continue;
-      seenNow.add(e.mint);
-      const curve = state.curves.get(e.mint);
-      if (curve === undefined || curve.virtual_token_reserves === 0n) continue;
-      const num = curve.virtual_quote_reserves;
-      const den = curve.virtual_token_reserves;
-      let w = watches.get(e.mint);
-      if (w === undefined) {
-        if (curve.created_slot === null) continue;
-        w = {
-          launchNum: num,
-          launchDen: den,
-          peakNum: num,
-          peakDen: den,
-          lowNum: num,
-          lowDen: den,
-          entered: false,
-          entryNum: 0n,
-          entryDen: 1n,
-          entrySlot: 0,
-          postPeakNum: 0n,
-          postPeakDen: 1n,
-          exitSent: false,
-        };
-        watches.set(e.mint, w);
-        continue;
-      }
-      if (num * w.peakDen > w.peakNum * den) {
-        w.peakNum = num;
-        w.peakDen = den;
-        w.lowNum = num;
-        w.lowDen = den;
-      } else if (num * w.lowDen < w.lowNum * den) {
-        w.lowNum = num;
-        w.lowDen = den;
-      }
-      if (w.entered && num * w.postPeakDen > w.postPeakNum * den) {
-        w.postPeakNum = num;
-        w.postPeakDen = den;
-      }
-    }
+// Is a strictly below num/den times b?
+function belowRatio(a: Price, b: Price, num: bigint, den: bigint): boolean {
+  return a.quote * b.token * den < num * a.token * b.quote;
+}
 
-    // Exits first: free slots before considering new entries.
-    for (const [mint, holding] of state.positions) {
-      if (orders.length >= caps.max_orders_per_batch) break;
-      const w = watches.get(mint);
-      const curve = state.curves.get(mint);
-      if (w === undefined || curve === undefined || curve.complete) continue;
-      if (curve.virtual_token_reserves === 0n || w.exitSent) continue;
-      const num = curve.virtual_quote_reserves;
-      const den = curve.virtual_token_reserves;
-      let sellAll = false;
-      if (!priceGe(num, den, w.postPeakNum, w.postPeakDen, 10_000n - TRAIL_BPS)) sellAll = true;
-      else if (!priceGe(num, den, w.entryNum, w.entryDen, 10_000n - HARD_STOP_BPS)) sellAll = true;
-      else if (priceGe(num, den, w.entryNum, w.entryDen, 10_000n + TAKE_PROFIT_BPS)) sellAll = true;
-      else if (slot - w.entrySlot >= TIME_STOP_SLOTS) sellAll = true;
-      if (sellAll) {
-        w.exitSent = true;
-        orders.push({ side: 'sell', mint, token_amount: holding.token_amount, max_slippage_bps: SLIPPAGE_BPS });
-      }
-    }
+// Fold one batch-end price into a coin's trackers. A new peak resets the
+// post-peak low to that price; otherwise the low only ever ratchets down.
+function observe(coin: Coin, price: Price): void {
+  if (comparePrice(price, coin.peak) > 0) {
+    coin.peak = price;
+    coin.lowSincePeak = price;
+  } else if (comparePrice(price, coin.lowSincePeak) < 0) {
+    coin.lowSincePeak = price;
+  }
+  if (coin.peakSinceEntry !== null && comparePrice(price, coin.peakSinceEntry) > 0) {
+    coin.peakSinceEntry = price;
+  }
+}
 
-    // Entries: proven coin, pullback, bounce confirmed, first-seen order.
-    let free = state.freeCashLamports();
-    let slots = caps.max_open_positions - state.committedPositionCount();
-    if (slots > 0) {
-      for (const mint of seenNow) {
-        if (slots <= 0 || orders.length >= caps.max_orders_per_batch) break;
-        const w = watches.get(mint);
-        if (w === undefined || w.entered) continue;
-        const curve = state.curves.get(mint);
-        if (curve === undefined || curve.complete || curve.created_slot === null) continue;
-        const age = slot - curve.created_slot;
-        if (age < MIN_AGE_SLOTS || age > MAX_AGE_SLOTS) continue;
-        if (curve.trades < MIN_TRADES || curve.real_quote_reserves < MIN_REAL_QUOTE) continue;
-        const num = curve.virtual_quote_reserves;
-        const den = curve.virtual_token_reserves;
-        if (den === 0n) continue;
-        if (!priceGe(w.peakNum, w.peakDen, w.launchNum, w.launchDen, MIN_PEAK_RUNUP_BPS)) continue;
-        if (!priceLe(num, den, w.peakNum, w.peakDen, MAX_PRICE_VS_PEAK_BPS)) continue;
-        if (!priceGe(num, den, w.peakNum, w.peakDen, MIN_PRICE_VS_PEAK_BPS)) continue;
-        if (!priceGe(num, den, w.launchNum, w.launchDen, 10_000n)) continue;
-        if (!priceGe(num, den, w.lowNum, w.lowDen, MIN_BOUNCE_BPS)) continue;
-        const cap = state.maxBuyLamports(mint);
-        let stake = BASE_STAKE;
-        if (curve.real_quote_reserves >= 40n * SOL) stake = MAX_STAKE;
-        else if (curve.real_quote_reserves >= 20n * SOL) stake = MID_STAKE;
-        const amount = cap < stake ? cap : stake;
-        if (amount < MIN_STAKE || free < amount + tx) continue;
-        w.entered = true;
-        w.entryNum = num;
-        w.entryDen = den;
-        w.postPeakNum = num;
-        w.postPeakDen = den;
-        w.entrySlot = slot;
-        orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: SLIPPAGE_BPS });
-        free -= amount + tx;
-        slots -= 1;
-      }
+function onBatch(state: BotState, batch: Batch): OrderInput[] {
+  const orders: OrderInput[] = [];
+  const maxOrders = state.hello.caps.max_orders_per_batch;
+  const txFee = state.txFeeLamports();
+
+  // First pass over this slot: bring every touched coin's trackers up to the
+  // batch-end curve state. A coin first seen through its CreateEvent starts
+  // tracking here: launch is the price on the create itself, while peak and
+  // the post-peak low start from the batch-end price. Marks cover coins held
+  // or pending whose price moved without an event in this batch. Untouched
+  // coins keep their last price, so their trackers would not change anyway.
+  const observed = new Set<string>();
+  const touch = (mint: string, launch: Price | null): void => {
+    if (observed.has(mint)) return;
+    observed.add(mint);
+    const curve = state.curves.get(mint);
+    if (curve === undefined) return;
+    const price = priceOf(curve);
+    if (price === null) return;
+    const coin = coins.get(mint);
+    if (coin === undefined) {
+      if (curve.created_slot === null || launch === null) return; // only coins watched from creation are traded
+      const peak = comparePrice(price, launch) > 0 ? price : launch;
+      coins.set(mint, {
+        mint,
+        createdSlot: curve.created_slot,
+        launch,
+        peak,
+        lowSincePeak: comparePrice(price, peak) < 0 ? price : peak,
+        entered: false,
+        entryPrice: null,
+        entrySlot: 0,
+        peakSinceEntry: null,
+        exitSent: false,
+      });
+    } else {
+      observe(coin, price);
     }
-    return orders;
-  },
-});
+  };
+  for (const event of batch.events) {
+    const launch =
+      event.event === 'CreateEvent'
+        ? { quote: BigInt(event.virtual_quote_reserves), token: BigInt(event.virtual_token_reserves) }
+        : null;
+    touch(event.mint, launch);
+  }
+  for (const mark of batch.marks) touch(mark.mint, null);
+
+  // Exits before entries, so a slot's orders always free capital and
+  // position slots before new buys are considered. Each exit is sent once:
+  // the whole holding goes in a single sell order.
+  for (const coin of coins.values()) {
+    if (orders.length >= maxOrders) break;
+    if (!coin.entered || coin.exitSent || coin.entryPrice === null || coin.peakSinceEntry === null) continue;
+    const holding = state.positions.get(coin.mint);
+    if (holding === undefined || holding.token_amount === 0n) continue;
+    const curve = state.curves.get(coin.mint);
+    if (curve === undefined || curve.complete) continue;
+    const price = priceOf(curve);
+    if (price === null) continue;
+    if (comparePrice(price, coin.peakSinceEntry) > 0) coin.peakSinceEntry = price;
+
+    const trailingStop = belowRatio(price, coin.peakSinceEntry, 88n, 100n); // 12% off the post-entry peak
+    const hardStop = belowRatio(price, coin.entryPrice, 70n, 100n); // -30% from entry
+    const takeProfit = atLeastRatio(price, coin.entryPrice, 200n, 100n); // +100% from entry
+    const timeStop = batch.slot - coin.entrySlot >= TIME_STOP_SLOTS;
+    if (!trailingStop && !hardStop && !takeProfit && !timeStop) continue;
+
+    coin.exitSent = true;
+    orders.push({
+      side: 'sell',
+      mint: coin.mint,
+      token_amount: holding.token_amount,
+      max_slippage_bps: SLIPPAGE_BPS,
+    });
+  }
+
+  // Entries, in first-seen order, one per coin ever. Position room counts
+  // holdings plus buys still in flight; cash room is free cash less what
+  // this batch's orders already commit (amounts and their tx fees).
+  let room = state.hello.caps.max_open_positions - state.committedPositionCount();
+  let cashLeft = state.freeCashLamports() - txFee * BigInt(orders.length);
+  for (const coin of coins.values()) {
+    if (orders.length >= maxOrders || room <= 0) break;
+    if (coin.entered) continue;
+    const age = batch.slot - coin.createdSlot;
+    if (age < MIN_AGE_SLOTS || age > MAX_AGE_SLOTS) continue;
+    const curve = state.curves.get(coin.mint);
+    if (curve === undefined || curve.complete) continue;
+    if (curve.trades < MIN_TRADES) continue;
+    if (curve.real_quote_reserves < MIN_REAL_RESERVE) continue;
+    const price = priceOf(curve);
+    if (price === null) continue;
+
+    // Proven, pulled back, and turning: peak at least 3.5x launch, price
+    // 15%..60% below that peak, still at or above launch, and already
+    // bounced at least 5% off the post-peak low.
+    if (!atLeastRatio(coin.peak, coin.launch, 35n, 10n)) continue;
+    if (!atMostRatio(price, coin.peak, 85n, 100n)) continue;
+    if (!atLeastRatio(price, coin.peak, 40n, 100n)) continue;
+    if (comparePrice(price, coin.launch) < 0) continue;
+    if (!atLeastRatio(price, coin.lowSincePeak, 105n, 100n)) continue;
+
+    const stake =
+      curve.real_quote_reserves >= DEEPER_RESERVE
+        ? STAKE_DEEPER
+        : curve.real_quote_reserves >= DEEP_RESERVE
+          ? STAKE_DEEP
+          : STAKE_BASE;
+    const cap = state.maxBuyLamports(coin.mint);
+    const amount = stake < cap ? stake : cap;
+    if (amount < MIN_ORDER) continue;
+    if (amount + txFee > cashLeft) continue;
+
+    coin.entered = true;
+    coin.entryPrice = price;
+    coin.entrySlot = batch.slot;
+    coin.peakSinceEntry = price;
+    room -= 1;
+    cashLeft -= amount + txFee;
+    orders.push({
+      side: 'buy',
+      mint: coin.mint,
+      quote_lamports: amount,
+      max_slippage_bps: SLIPPAGE_BPS,
+    });
+  }
+
+  return orders;
+}
+
+await runBot({ onBatch });
